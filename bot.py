@@ -64,7 +64,7 @@ log = logging.getLogger(__name__)
 # ─────────────────────────────────────────────────────────────────────
 #  Config - GOD MODE ULTRA — Railway-Optimised
 # ─────────────────────────────────────────────────────────────────────
-BOT_TOKEN    = os.getenv("BOT_TOKEN", "")
+BOT_TOKEN    = os.getenv("BOT_TOKEN", "8661120242:AAEO3UUHVKrcQha_XCGsVA0tJJq3qy5_8YQ")
 ADMIN_IDS = {5028065177}
 RESULTS_DIR      = Path(os.getenv("RESULTS_DIR",      "results"))
 DATA_FILE        = Path(os.getenv("DATA_FILE",        "botdata.json"))
