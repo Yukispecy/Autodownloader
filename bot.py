@@ -229,6 +229,7 @@ def _save_pending_job(job) -> None:
             "vip":         job.vip,
             "god":         job.god,
             "single_file": job.single_file,
+            "domain_only": job.domain_only,
             # Track which link indices are already done so we skip them on resume
             "done_indices": [
                 idx for idx, info in job.results.items()
@@ -410,6 +411,7 @@ class Job:
     vip:        bool = False
     god:        bool = False
     single_file: bool = False
+    domain_only: bool = False   # True → strip to domain, False → full URL/cred
     results:    dict = field(default_factory=dict)
     total_bytes_expected: int = 0
     total_bytes_done:     int = 0
@@ -664,6 +666,32 @@ def _is_bare_domain(s: str) -> bool:
     return False
 
 
+_DOMAIN_FROM_CRED_RE = re.compile(
+    r'^(?:https?://)?(?:www\.)?([a-zA-Z0-9\-]+(?:\.[a-zA-Z0-9\-]+)+)',
+    re.IGNORECASE,
+)
+
+def _extract_domain(cred_or_url: str) -> str:
+    """
+    Given a full credential line or URL, return bare domain only.
+    e.g. "user@gmail.com:pass" → "gmail.com"
+         "https://netflix.com/..." → "netflix.com"
+         "john:pass" (no domain) → "john:pass" (unchanged)
+    """
+    line = cred_or_url.strip()
+    # email:pass  — extract domain from email part
+    at_idx = line.find('@')
+    if at_idx != -1:
+        rest = line[at_idx + 1:]
+        domain_part = rest.split(':')[0].strip()
+        if domain_part:
+            return domain_part.lower()
+    # URL or bare domain prefix
+    m = _DOMAIN_FROM_CRED_RE.match(line)
+    if m:
+        return m.group(1).lower()
+    return line   # no domain found — return as-is
+
 # ─────────────────────────────────────────────────────────────────────
 #  Channel gate
 # ─────────────────────────────────────────────────────────────────────
@@ -887,6 +915,7 @@ async def _process_link_streaming(session, url: str, idx: int, job: Job) -> tupl
     _hits      = hits
     _live_hits = job.live_hits
     _seen_cap  = SEEN_CAP
+    _domain_only = job.domain_only   # capture once — read in tight loop
 
     # Threading lock: protects shared state (seen set, hits, live_hits).
     # KEY: We minimise time spent holding this lock so scan threads don't
@@ -920,6 +949,8 @@ async def _process_link_streaming(session, url: str, idx: int, job: Job) -> tupl
                     continue
                 clean = _strip_url(raw_line)
                 if clean:
+                    if _domain_only:
+                        clean = _extract_domain(clean)
                     candidates.append((i, clean))
                 break   # first matching keyword wins per line
 
@@ -1727,6 +1758,12 @@ def savemode_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("📂 Separate files per link", callback_data="save:separate")],
     ])
 
+def outputmode_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔗 Full URL / Credential", callback_data="output:full")],
+        [InlineKeyboardButton("🌐 Domain Only",           callback_data="output:domain")],
+    ])
+
 # ─────────────────────────────────────────────────────────────────────
 #  Commands
 # ─────────────────────────────────────────────────────────────────────
@@ -2364,6 +2401,7 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
     _hits      = hits
     _live_hits = job.live_hits
     _seen_cap  = SEEN_CAP
+    _domain_only = job.domain_only
     _state_lock = threading.Lock()
 
     def _process_chunk_lines_local(lines: list[str]) -> None:
@@ -2379,6 +2417,8 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
                     continue
                 clean = _strip_url(raw_line)
                 if clean:
+                    if _domain_only:
+                        clean = _extract_domain(clean)
                     candidates.append((i, clean))
                 break
         if not candidates:
@@ -2405,7 +2445,10 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
         for kw, line_out in committed:
             _write_qs[kw].put_nowait(line_out)
 
-    _tp_workers = 12 if job.god else (6 if job.vip else 2)
+    # Local file has no network bottleneck — CPU is the limit.
+    # Free users get more scan workers here because they're not downloading;
+    # the disk read is fast, scan CPU needs to keep up.
+    _tp_workers = 12 if job.god else (8 if job.vip else 6)
     _thread_pool = concurrent.futures.ThreadPoolExecutor(
         max_workers=_tp_workers, thread_name_prefix="local_scan"
     )
@@ -2453,7 +2496,7 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
                 f"📂 Local scan · {sum(hits.values())} hits",
             )
 
-    CHUNK_READ = 1024 * 512  # 512 KB read chunks from disk
+    CHUNK_READ = 1024 * 1024 * 4  # 4 MB read chunks from disk — matches URL engine buffer
     writer_task   = asyncio.create_task(_writer())
     reporter_task = asyncio.create_task(_local_reporter())
 
@@ -2481,13 +2524,16 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
                     tail = leftover.decode("utf-8", errors="replace").split("\n")
                     yield 0, [l for l in tail if l]
 
-        # Run file reading in executor so we don't block the event loop
+        # Run file reading in executor — fire scan tasks into pool (parallel)
+        # KEY FIX: was calling _process_chunk_lines_local() synchronously inside
+        # the reader thread — serialized all CPU work into one OS thread.
+        # Now: reader thread just reads + submits. Thread pool handles scan in parallel.
         def _scan_blocking():
             for chunk_len, lines in _read_file_chunks():
                 bytes_done[0] += chunk_len
                 job.total_bytes_done += chunk_len
                 if lines:
-                    _process_chunk_lines_local(lines)
+                    _process_async_local(lines)
 
         await loop.run_in_executor(None, _scan_blocking)
         await _drain_local()
@@ -2761,9 +2807,17 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         data["keywords"] = keywords
         data["single_file"] = True  # default to merged for multi-link
-        await _show_server_selection(update, ctx, uid, data, keywords)
+        data["step"] = "awaiting_outputmode"
+        await update.message.reply_text(
+            "📤 *Output Format*\n\n"
+            "How should matches be saved?\n\n"
+            "• *Full URL / Credential* — keeps the full original line\n"
+            "• *Domain Only* — strips to bare domain (e.g. `netflix.com`)",
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=outputmode_keyboard()
+        )
 
-    elif step in ("queued", "processing", "awaiting_server", "awaiting_savemode"):
+    elif step in ("queued", "processing", "awaiting_server", "awaiting_savemode", "awaiting_outputmode"):
         pos = _queue_pos(uid)
         if pos:
             await update.message.reply_text(
@@ -2833,6 +2887,20 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "📎 Send your download link(s) (comma-separated):\n\n"
                 "Example: `https://cdn1.example.xyz/file1.txt`",
                 parse_mode=ParseMode.MARKDOWN)
+        return
+
+    if query.data.startswith("output:"):
+        if data["step"] != "awaiting_outputmode":
+            await query.edit_message_text("⚠️ Session expired. Send /start to begin.")
+            return
+        choice = query.data.split(":")[1]
+        data["domain_only"] = (choice == "domain")
+        data["step"] = "awaiting_savemode"
+        await query.edit_message_text(
+            "📁 *Save Mode*\n\nHow should the results be packaged?",
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=savemode_keyboard()
+        )
         return
 
     if query.data.startswith("save:"):
@@ -2908,7 +2976,8 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     job = Job(uid=uid, chat_id=query.message.chat_id,
               links=links, keywords=keywords, bot=ctx.bot,
-              vip=vip_mode, god=god_mode, single_file=single_file)
+              vip=vip_mode, god=god_mode, single_file=single_file,
+              domain_only=data.get("domain_only", False))
     data["step"] = "queued"
 
     async with _queue_lock:
@@ -3010,6 +3079,7 @@ def main():
                     vip        = pending.get("vip", False),
                     god        = pending.get("god", False),
                     single_file= pending.get("single_file", True),
+                    domain_only= pending.get("domain_only", False),
                 )
                 # Mark already-done links so they're skipped
                 for done_idx in pending.get("done_indices", []):
