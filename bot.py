@@ -690,47 +690,72 @@ _DOMAIN_STRIP_PREFIXES = (
     "https://", "http://", "ftp://", "mailto://", "mailto:",
 )
 
+# Minimum real TLD length — single-char TLDs don't exist
+_MIN_TLD_LEN = 2
+# Known garbage / test TLDs to drop
+_FAKE_TLDS = frozenset({
+    "cet", "loc", "local", "test", "invalid", "example",
+    "localhost", "internal", "corp", "lan",
+})
+
+def _is_valid_domain(d: str) -> bool:
+    """Quick sanity check — rejects IPs, fake TLDs, single-label strings."""
+    if not d or '.' not in d:
+        return False
+    # no spaces, no colons in a clean domain
+    if ' ' in d or ':' in d:
+        return False
+    parts = d.split('.')
+    tld = parts[-1].lower()
+    if len(tld) < _MIN_TLD_LEN or tld in _FAKE_TLDS:
+        return False
+    # all parts must be non-empty
+    if any(not p for p in parts):
+        return False
+    return True
+
 def _extract_domain(cred_or_url: str) -> str:
     """
     Extract bare domain from any combo-list line or URL.
-    Logic ported from domain_extractor.py — handles:
+    Returns "" if no valid domain found — callers must filter empty strings.
+
+    Handles:
       user@gmail.com:pass        → gmail.com
       https://netflix.com/path   → netflix.com
       netflix.com:user:pass      → netflix.com
-      john:pass  (no domain)     → john:pass  (unchanged)
+      john:pass  (no domain)     → ""  (dropped)
+      FREE TXT's HERE !!        → ""  (dropped)
+      jwoybuy.cet               → ""  (fake TLD, dropped)
     """
     line = cred_or_url.strip()
     if not line:
-        return line
+        return ""
 
     # ── 1. email:pass — extract domain from the email part ───────────
     at_idx = line.find('@')
     if at_idx != -1:
         rest = line[at_idx + 1:]
         domain_part = rest.split(':')[0].split('/')[0].strip()
-        if domain_part and '.' in domain_part:
-            # clean trailing punctuation
-            domain_part = domain_part.rstrip("/.,;:!?\"'")
-            return domain_part.lower()
+        domain_part = domain_part.rstrip("/.,;:!?\"'").lower()
+        if _is_valid_domain(domain_part):
+            return domain_part
 
     # ── 2. Broad regex — pulls first hostname from the line ──────────
     m = _DOMAIN_BROAD_RE.search(line)
     if m:
         d = m.group(1)
-        # strip any surviving scheme prefix
         for prefix in _DOMAIN_STRIP_PREFIXES:
             if d.startswith(prefix):
                 d = d[len(prefix):]
         if d.startswith("www."):
             d = d[4:]
-        # strip path / port leftovers
         d = d.rstrip("/.,;:!?\"'")
         d = d.split("/")[0].split("?")[0].split("#")[0].strip().lower()
-        if d and '.' in d:
+        if _is_valid_domain(d):
             return d
 
-    # ── 3. Fallback — line has no recognisable domain ────────────────
-    return line
+    # ── 3. No valid domain found → caller drops this line ────────────
+    return ""
 
 # ─────────────────────────────────────────────────────────────────────
 #  Channel gate
@@ -991,6 +1016,8 @@ async def _process_link_streaming(session, url: str, idx: int, job: Job) -> tupl
                 if clean:
                     if _domain_only:
                         clean = _extract_domain(clean)
+                        if not clean:          # no valid domain → skip line
+                            break
                     candidates.append((i, clean))
                 break   # first matching keyword wins per line
 
@@ -2459,6 +2486,8 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
                 if clean:
                     if _domain_only:
                         clean = _extract_domain(clean)
+                        if not clean:          # no valid domain → skip line
+                            break
                     candidates.append((i, clean))
                 break
         if not candidates:
