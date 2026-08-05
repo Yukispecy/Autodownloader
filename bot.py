@@ -213,7 +213,7 @@ def _save_data() -> None:
 
 async def _asave() -> None:
     """Non-blocking wrapper — runs _save_data in a thread so the event loop never stalls."""
-    await asyncio.get_event_loop().run_in_executor(None, _save_data)
+    await asyncio.get_running_loop().run_in_executor(None, _save_data)
 
 # ─────────────────────────────────────────────────────────────────────
 #  Pending-job persistence  (crash-resume)
@@ -366,12 +366,12 @@ async def _update_card(job, pct: int = 0, speed_mb: float = 0.0,
     job._card_eta   = eta
     job._card_phase = phase
 
-    now = asyncio.get_event_loop().time()
+    now = asyncio.get_running_loop().time()
     if not force and now - job._card_last_edit < CARD_MIN_INTERVAL:
         return
 
     async with job._card_lock:
-        now = asyncio.get_event_loop().time()
+        now = asyncio.get_running_loop().time()
         if not force and now - job._card_last_edit < CARD_MIN_INTERVAL:
             return
 
@@ -387,11 +387,11 @@ async def _update_card(job, pct: int = 0, speed_mb: float = 0.0,
                 text=card,
                 parse_mode=ParseMode.MARKDOWN,
             )
-            job._card_last_edit = asyncio.get_event_loop().time()
+            job._card_last_edit = asyncio.get_running_loop().time()
         except TelegramError as e:
             err = str(e).lower()
             if "not modified" in err:
-                job._card_last_edit = asyncio.get_event_loop().time()
+                job._card_last_edit = asyncio.get_running_loop().time()
             elif "429" in err or "flood" in err:
                 log.debug(f"Card flood-control — will retry next cycle")
             else:
@@ -842,7 +842,7 @@ async def _process_link_streaming(session, url: str, idx: int, job: Job) -> tupl
     reporter_stop = asyncio.Event()
 
     async def _progress_reporter():
-        t0       = asyncio.get_event_loop().time()
+        t0       = asyncio.get_running_loop().time()
         last_done  = 0
         last_speed = 0.0
         while not reporter_stop.is_set():
@@ -850,7 +850,7 @@ async def _process_link_streaming(session, url: str, idx: int, job: Job) -> tupl
             if reporter_stop.is_set():
                 break
             done    = bytes_done[0]
-            elapsed = asyncio.get_event_loop().time() - t0
+            elapsed = asyncio.get_running_loop().time() - t0
             delta   = done - last_done
             last_done = done
             spd = (delta / 3) / 1_048_576  # MB/s over last 3s window
@@ -990,7 +990,7 @@ async def _process_link_streaming(session, url: str, idx: int, job: Job) -> tupl
         """Wait for all in-flight scan futures to finish (called before exiting)."""
         if not _pending_scans:
             return
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         await loop.run_in_executor(
             None, lambda: [f.result() for f in _pending_scans]
         )
@@ -1241,7 +1241,7 @@ def _sync_cleanup(temp_files: list) -> int:
     return removed
 
 async def cleanup_job(job: Job):
-    removed = await asyncio.get_event_loop().run_in_executor(
+    removed = await asyncio.get_running_loop().run_in_executor(
         None, _sync_cleanup, list(job.temp_files)
     )
     log.info(f"Cleanup done — {removed} files for uid={job.uid}")
@@ -1275,7 +1275,7 @@ async def split_and_send(bot, chat_id: int, result_path: Path,
         await safe_send_doc(bot, chat_id, result_path, caption=cap)
         return
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     def _sync_split() -> list[Path]:
         paths: list[Path] = []
@@ -2422,7 +2422,7 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
     async def _drain_local() -> None:
         if not _pending_scans:
             return
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, lambda: [f.result() for f in _pending_scans])
 
     # Progress reporter for local scan
@@ -2431,14 +2431,14 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
     reporter_stop = asyncio.Event()
 
     async def _local_reporter():
-        t0 = asyncio.get_event_loop().time()
+        t0 = asyncio.get_running_loop().time()
         last_done = 0
         while not reporter_stop.is_set():
             await asyncio.sleep(3)
             if reporter_stop.is_set():
                 break
             done    = bytes_done[0]
-            elapsed = asyncio.get_event_loop().time() - t0
+            elapsed = asyncio.get_running_loop().time() - t0
             delta   = done - last_done
             last_done = done
             spd = (delta / 3) / 1_048_576
@@ -2458,7 +2458,7 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
     reporter_task = asyncio.create_task(_local_reporter())
 
     try:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         def _read_file_chunks():
             """Read file in 512KB chunks, yield decoded line batches."""
@@ -2919,10 +2919,6 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 #  Entry point
 # ─────────────────────────────────────────────────────────────────────
 def main():
-    global _job_queue, _queue_lock
-    _job_queue = asyncio.Queue()
-    _queue_lock = asyncio.Lock()
-
     if not BOT_TOKEN:
         log.critical("BOT_TOKEN environment variable is not set — exiting.")
         return
@@ -2973,6 +2969,11 @@ def main():
 
     async def post_init(application: Application):
         from telegram import BotCommandScopeChat
+
+        # ── Init queue primitives inside the running event loop ──────
+        global _job_queue, _queue_lock
+        _job_queue  = asyncio.Queue()
+        _queue_lock = asyncio.Lock()
 
         # ── Start Pyrogram MTProto client ────────────────────────────
         global _pyro_client
@@ -3162,7 +3163,6 @@ def main():
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=True,
-        close_loop=False,
         stop_signals=(signal.SIGINT, signal.SIGTERM),
     )
 
