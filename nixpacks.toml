@@ -1,5 +1,5 @@
 [phases.setup]
-nixPkgs = ["python311", "gcc", "libffi"]
+nixPkgs = ["python312", "gcc", "libffi"]
 
 [phases.install]
 cmds = [
