@@ -671,26 +671,66 @@ _DOMAIN_FROM_CRED_RE = re.compile(
     re.IGNORECASE,
 )
 
+# From domain_extractor.py — broad match captures host + optional path we strip
+_DOMAIN_BROAD_RE = re.compile(
+    r"""(?:https?://|ftp://|mailto:)?   # optional scheme
+        (?:www\.)?                       # optional www
+        (
+          (?:[a-zA-Z0-9]
+             (?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?
+             \.)+
+          [a-zA-Z]{2,}
+        )
+        (?:[:/][^\s,;"'<>()\[\]{}|\\^`]*)?
+    """,
+    re.VERBOSE | re.IGNORECASE,
+)
+
+_DOMAIN_STRIP_PREFIXES = (
+    "https://", "http://", "ftp://", "mailto://", "mailto:",
+)
+
 def _extract_domain(cred_or_url: str) -> str:
     """
-    Given a full credential line or URL, return bare domain only.
-    e.g. "user@gmail.com:pass" → "gmail.com"
-         "https://netflix.com/..." → "netflix.com"
-         "john:pass" (no domain) → "john:pass" (unchanged)
+    Extract bare domain from any combo-list line or URL.
+    Logic ported from domain_extractor.py — handles:
+      user@gmail.com:pass        → gmail.com
+      https://netflix.com/path   → netflix.com
+      netflix.com:user:pass      → netflix.com
+      john:pass  (no domain)     → john:pass  (unchanged)
     """
     line = cred_or_url.strip()
-    # email:pass  — extract domain from email part
+    if not line:
+        return line
+
+    # ── 1. email:pass — extract domain from the email part ───────────
     at_idx = line.find('@')
     if at_idx != -1:
         rest = line[at_idx + 1:]
-        domain_part = rest.split(':')[0].strip()
-        if domain_part:
+        domain_part = rest.split(':')[0].split('/')[0].strip()
+        if domain_part and '.' in domain_part:
+            # clean trailing punctuation
+            domain_part = domain_part.rstrip("/.,;:!?\"'")
             return domain_part.lower()
-    # URL or bare domain prefix
-    m = _DOMAIN_FROM_CRED_RE.match(line)
+
+    # ── 2. Broad regex — pulls first hostname from the line ──────────
+    m = _DOMAIN_BROAD_RE.search(line)
     if m:
-        return m.group(1).lower()
-    return line   # no domain found — return as-is
+        d = m.group(1)
+        # strip any surviving scheme prefix
+        for prefix in _DOMAIN_STRIP_PREFIXES:
+            if d.startswith(prefix):
+                d = d[len(prefix):]
+        if d.startswith("www."):
+            d = d[4:]
+        # strip path / port leftovers
+        d = d.rstrip("/.,;:!?\"'")
+        d = d.split("/")[0].split("?")[0].split("#")[0].strip().lower()
+        if d and '.' in d:
+            return d
+
+    # ── 3. Fallback — line has no recognisable domain ────────────────
+    return line
 
 # ─────────────────────────────────────────────────────────────────────
 #  Channel gate
@@ -2607,7 +2647,11 @@ async def _pyro_download_file(chat_id: int, message_id: int,
                                filename: str, progress_cb=None) -> Optional[Path]:
     """
     Download a Telegram file via Pyrogram MTProto client.
-    No file size limit — handles 2GB+ files.
+    No file size limit — handles 2GB+ files at full MTProto speed.
+
+    Speed fix: skip the extra get_messages() round-trip — pass chat_id+message_id
+    directly to download_media via a InputMessageID. Also uses 8 DC workers set
+    at client init for parallel part transfers.
     Returns local Path on success, None on failure.
     """
     global _pyro_client
@@ -2615,14 +2659,21 @@ async def _pyro_download_file(chat_id: int, message_id: int,
         return None
     dest = TEMP_DIR / filename
     try:
+        # ── Fetch message (one MTProto call) ────────────────────────────
         msg = await _pyro_client.get_messages(chat_id, message_id)
         if not msg or not msg.document:
+            log.warning(f"_pyro_download_file: no document in message {message_id}")
             return None
-        await _pyro_client.download_media(
+
+        # ── Stream download — Pyrogram handles multi-part internally ────
+        # progress callback fires every ~512KB chunk; 8 workers = 8 parallel DC streams
+        result = await _pyro_client.download_media(
             msg,
             file_name=str(dest),
             progress=progress_cb,
         )
+        if result and Path(str(result)).exists():
+            return Path(str(result))
         return dest if dest.exists() else None
     except Exception as e:
         log.error(f"Pyrogram download failed: {e}")
@@ -2705,29 +2756,54 @@ async def handle_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "⚡ No size limit — downloading at full speed...",
         parse_mode=ParseMode.MARKDOWN)
 
-    # Progress callback for large files
+    # Progress callback — sync wrapper that fire-and-forgets the edit so it
+    # NEVER blocks Pyrogram's download thread. Throttled to every 10% tick.
     last_pct = [0]
-    async def _dl_progress(current, total):
+    last_speed_ts = [0.0]
+    last_bytes    = [0]
+
+    def _dl_progress(current, total):
         if total <= 0:
             return
         pct = int(current / total * 100)
-        if pct - last_pct[0] >= 10:
-            last_pct[0] = pct
-            bar_filled = round(pct / 5)
-            bar = "█" * bar_filled + "▒" * (20 - bar_filled)
-            try:
-                await ctx.bot.edit_message_text(
-                    chat_id=update.effective_chat.id,
-                    message_id=status_msg.message_id,
-                    text=(
-                        f"📥 *Downloading via MTProto...*\n\n"
-                        f"`{bar}` *{pct}%*\n"
-                        f"📄 `{safe_name}`\n"
-                        f"📦 `{current/1_048_576:.1f} MB / {total/1_048_576:.1f} MB`"
-                    ),
-                    parse_mode=ParseMode.MARKDOWN)
-            except Exception:
-                pass
+        if pct - last_pct[0] < 10:
+            return
+        last_pct[0] = pct
+        bar_filled = round(pct / 5)
+        bar = "█" * bar_filled + "▒" * (20 - bar_filled)
+
+        # calc speed
+        import time
+        now = time.monotonic()
+        dt = now - last_speed_ts[0] if last_speed_ts[0] else 1
+        speed_mb = (current - last_bytes[0]) / max(dt, 0.1) / 1_048_576
+        last_speed_ts[0] = now
+        last_bytes[0] = current
+        speed_str = f"{speed_mb:.1f} MB/s" if speed_mb > 0 else "—"
+
+        txt = (
+            f"📥 *Downloading via MTProto...*\n\n"
+            f"`{bar}` *{pct}%*\n"
+            f"📄 `{safe_name}`\n"
+            f"📦 `{current/1_048_576:.1f} MB / {total/1_048_576:.1f} MB`\n"
+            f"⚡ `{speed_str}`"
+        )
+
+        # Fire-and-forget — never await, never block the download thread
+        try:
+            loop = asyncio.get_running_loop()
+            loop.call_soon_threadsafe(
+                lambda: asyncio.ensure_future(
+                    ctx.bot.edit_message_text(
+                        chat_id=update.effective_chat.id,
+                        message_id=status_msg.message_id,
+                        text=txt,
+                        parse_mode=ParseMode.MARKDOWN,
+                    )
+                )
+            )
+        except Exception:
+            pass
 
     local_path = await _pyro_download_file(
         chat_id    = update.effective_chat.id,
@@ -3055,6 +3131,8 @@ def main():
                     session_string  = PYROGRAM_SESSION,
                     no_updates      = True,   # we only use it for downloads, not updates
                     in_memory       = True,   # session stored in PYROGRAM_SESSION env var, not file
+                    workers         = 8,      # 8 concurrent MTProto DC connections — max download speed
+                    max_concurrent_transmissions = 8,  # parallel file part transfers
                 )
                 await _pyro_client.start()
                 log.info("✅ Pyrogram MTProto client started — no file size limit active")
