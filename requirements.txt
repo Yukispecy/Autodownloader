@@ -3,4 +3,5 @@ aiohttp>=3.9.0
 aiofiles>=23.0.0
 pyrogram==2.0.106
 tgcrypto>=1.2.5
-# v2
+httpx
+# bust-v3
