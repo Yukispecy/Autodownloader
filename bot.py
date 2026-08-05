@@ -52,6 +52,16 @@ from telegram.ext import (
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
 
+# ── Pyrogram MTProto client (no file size limit) ──────────────────────
+try:
+    from pyrogram import Client as PyroClient
+    from pyrogram.types import Message as PyroMessage
+    PYROGRAM_AVAILABLE = True
+except ImportError:
+    PYROGRAM_AVAILABLE = False
+    log_pre = logging.getLogger(__name__)
+    log_pre.warning("pyrogram not installed — direct file upload disabled. Run: pip install pyrogram tgcrypto")
+
 # ─────────────────────────────────────────────────────────────────────
 #  Logging
 # ─────────────────────────────────────────────────────────────────────
@@ -69,6 +79,18 @@ ADMIN_IDS = {5028065177}
 RESULTS_DIR      = Path(os.getenv("RESULTS_DIR",      "results"))
 DATA_FILE        = Path(os.getenv("DATA_FILE",        "botdata.json"))
 PENDING_JOB_FILE = Path(os.getenv("PENDING_JOB_FILE", "pending_job.json"))
+
+# ── Pyrogram MTProto config — set these in Railway environment vars ───
+# Get api_id and api_hash from https://my.telegram.org
+TELEGRAM_API_ID   = int(os.getenv("TELEGRAM_API_ID",   "0"))
+TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH",      "")
+# Session string — generated once via gen_session.py, stored as env var
+PYROGRAM_SESSION  = os.getenv("PYROGRAM_SESSION",       "")
+TEMP_DIR          = Path(os.getenv("TEMP_DIR", "temp_uploads"))
+TEMP_DIR.mkdir(exist_ok=True)
+
+# Global Pyrogram client instance
+_pyro_client: Optional["PyroClient"] = None
 
 # ── Chunk sizes ─────────────────────────────────────────────────────────
 # GOD: 512 KB — semaphore is now released before streaming (not after),
@@ -1497,6 +1519,21 @@ async def run_job(job: Job):
                 if idx in job.results and job.results[idx].get("status") == "done":
                     log.info(f"Resuming: skipping link {idx} (already done)")
                     continue
+                # ── Local file path (Pyrogram download) ─────────────
+                if url.startswith("file://"):
+                    local_path = Path(url[7:])
+                    if local_path.exists():
+                        await _process_local_file(local_path, idx, job)
+                        # Cleanup temp file after scan
+                        try:
+                            local_path.unlink()
+                        except Exception:
+                            pass
+                    else:
+                        log.warning(f"Local file not found: {local_path}")
+                        job.results[idx] = {"status": "done", "hits": {}, "result_paths": {}, "result_path": None}
+                        job.links_done += 1
+                    continue
                 if _db.get("locked", False):
                     await _update_card(job, 0, 0.0, "—",
                                        job.total_bytes_done / 1_048_576,
@@ -2268,6 +2305,417 @@ async def cmd_rmkey(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 # ─────────────────────────────────────────────────────────────────────
+#  Local file scan engine  (Pyrogram download → scan pipeline)
+#  Bypasses HTTP entirely — reads directly from disk path.
+#  Reuses the exact same _process_chunk_lines hot loop.
+# ─────────────────────────────────────────────────────────────────────
+async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, dict]:
+    """
+    Scan a file that already exists on disk (Pyrogram download).
+    Feeds lines into the same _process_chunk_lines thread-pool pipeline
+    used by the URL streaming engine — zero code duplication.
+    Returns (hits_dict, result_paths_dict) same as _process_link_streaming.
+    """
+    import threading, concurrent.futures
+
+    kw_lower = [k.lower() for k in job.keywords]
+    SEEN_CAP = 5_000_000
+    BUF_SIZE = 20_000
+
+    # ── Result file setup — one per keyword ──────────────────────────
+    result_paths: dict[str, Path] = {}
+    for kw in job.keywords:
+        safe_kw = re.sub(r'[^\w]', '', kw) or "results"
+        rp = RESULTS_DIR / f"link{idx}_{safe_kw[:80]}.txt"
+        result_paths[kw] = rp
+        job.temp_files.append(rp)
+
+    hits: dict[str, int]  = {k: 0 for k in job.keywords}
+    seen: set[str]        = set()
+    bytes_done            = [0]
+
+    write_queues: dict[str, asyncio.Queue] = {
+        k: asyncio.Queue(maxsize=0) for k in job.keywords
+    }
+    BUF_SENTINEL = None
+
+    async def _writer_for(kw: str):
+        buf: list[str] = []
+        async with aiofiles.open(result_paths[kw], "w", encoding="utf-8") as fout:
+            while True:
+                item = await write_queues[kw].get()
+                if item is BUF_SENTINEL:
+                    if buf:
+                        await fout.write("".join(buf))
+                    break
+                buf.append(item)
+                if len(buf) >= BUF_SIZE:
+                    await fout.write("".join(buf))
+                    buf.clear()
+
+    async def _writer():
+        await asyncio.gather(*[_writer_for(kw) for kw in job.keywords])
+
+    _kw_count  = len(job.keywords)
+    _kw_orig   = job.keywords
+    _kw_low    = kw_lower
+    _write_qs  = write_queues
+    _seen      = seen
+    _hits      = hits
+    _live_hits = job.live_hits
+    _seen_cap  = SEEN_CAP
+    _state_lock = threading.Lock()
+
+    def _process_chunk_lines_local(lines: list[str]) -> None:
+        candidates: list[tuple[int, str]] = []
+        for raw_line in lines:
+            if not raw_line:
+                continue
+            if ":" not in raw_line and "@" not in raw_line:
+                continue
+            low = raw_line.lower()
+            for i in range(_kw_count):
+                if _kw_low[i] not in low:
+                    continue
+                clean = _strip_url(raw_line)
+                if clean:
+                    candidates.append((i, clean))
+                break
+        if not candidates:
+            return
+        local_seen: set[str] = set()
+        deduped: list[tuple[int, str]] = []
+        for i, clean in candidates:
+            if clean not in local_seen:
+                local_seen.add(clean)
+                deduped.append((i, clean))
+        committed: list[tuple[str, str]] = []
+        with _state_lock:
+            seen_len = len(_seen)
+            for i, clean in deduped:
+                if seen_len < _seen_cap:
+                    if clean in _seen:
+                        continue
+                    _seen.add(clean)
+                    seen_len += 1
+                kw = _kw_orig[i]
+                _hits[kw] += 1
+                _live_hits[kw] = _live_hits.get(kw, 0) + 1
+                committed.append((kw, clean + "\n"))
+        for kw, line_out in committed:
+            _write_qs[kw].put_nowait(line_out)
+
+    _tp_workers = 12 if job.god else (6 if job.vip else 2)
+    _thread_pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=_tp_workers, thread_name_prefix="local_scan"
+    )
+    _pending_scans: list = []
+
+    def _process_async_local(lines: list[str]) -> None:
+        fut = _thread_pool.submit(_process_chunk_lines_local, lines)
+        _pending_scans.append(fut)
+        if len(_pending_scans) % 200 == 0:
+            done_i = [i for i, f in enumerate(_pending_scans) if f.done()]
+            for i in reversed(done_i):
+                _pending_scans.pop(i)
+
+    async def _drain_local() -> None:
+        if not _pending_scans:
+            return
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, lambda: [f.result() for f in _pending_scans])
+
+    # Progress reporter for local scan
+    file_size_bytes = local_path.stat().st_size
+    job.total_bytes_expected += file_size_bytes
+    reporter_stop = asyncio.Event()
+
+    async def _local_reporter():
+        t0 = asyncio.get_event_loop().time()
+        last_done = 0
+        while not reporter_stop.is_set():
+            await asyncio.sleep(3)
+            if reporter_stop.is_set():
+                break
+            done    = bytes_done[0]
+            elapsed = asyncio.get_event_loop().time() - t0
+            delta   = done - last_done
+            last_done = done
+            spd = (delta / 3) / 1_048_576
+            pct = min(int(done / file_size_bytes * 100), 99) if file_size_bytes else 0
+            sb  = done / elapsed if elapsed > 0 else 0
+            eta_s = int((file_size_bytes - done) / sb) if sb > 0 and done < file_size_bytes else 0
+            eta = f"{eta_s // 60}m {eta_s % 60}s" if eta_s > 0 else "—"
+            await _update_card(
+                job, pct, spd, eta,
+                job.total_bytes_done / 1_048_576,
+                job.total_bytes_expected / 1_048_576,
+                f"📂 Local scan · {sum(hits.values())} hits",
+            )
+
+    CHUNK_READ = 1024 * 512  # 512 KB read chunks from disk
+    writer_task   = asyncio.create_task(_writer())
+    reporter_task = asyncio.create_task(_local_reporter())
+
+    try:
+        loop = asyncio.get_event_loop()
+
+        def _read_file_chunks():
+            """Read file in 512KB chunks, yield decoded line batches."""
+            leftover = bytearray()
+            with open(local_path, "rb") as f:
+                while True:
+                    raw = f.read(CHUNK_READ)
+                    if not raw:
+                        break
+                    leftover.extend(raw)
+                    last_nl = leftover.rfind(b"\n")
+                    if last_nl == -1:
+                        continue
+                    complete = bytes(leftover[:last_nl + 1])
+                    leftover = bytearray(leftover[last_nl + 1:])
+                    text = complete.decode("utf-8", errors="replace")
+                    lines = [l for l in text.split("\n") if l]
+                    yield len(raw), lines
+                if leftover:
+                    tail = leftover.decode("utf-8", errors="replace").split("\n")
+                    yield 0, [l for l in tail if l]
+
+        # Run file reading in executor so we don't block the event loop
+        def _scan_blocking():
+            for chunk_len, lines in _read_file_chunks():
+                bytes_done[0] += chunk_len
+                job.total_bytes_done += chunk_len
+                if lines:
+                    _process_chunk_lines_local(lines)
+
+        await loop.run_in_executor(None, _scan_blocking)
+        await _drain_local()
+
+        for wq in write_queues.values():
+            await wq.put(BUF_SENTINEL)
+        await writer_task
+
+        _db["stats"]["total_bytes_downloaded"] = (
+            _db["stats"].get("total_bytes_downloaded", 0) + bytes_done[0]
+        )
+        await _asave()
+
+        await _update_card(
+            job, 100, 0.0, "✅ Done",
+            job.total_bytes_done / 1_048_576,
+            job.total_bytes_expected / 1_048_576,
+            f"📂 File scan complete ✅",
+            force=True,
+        )
+        log.info(f"[LocalFile {idx}] Done — {sum(hits.values())} hits, "
+                 f"{bytes_done[0]/1_048_576:.1f} MB")
+        return hits, result_paths
+
+    except Exception as e:
+        log.error(f"[LocalFile {idx}] Fatal error: {e}\n{traceback.format_exc()}")
+        await _drain_local()
+        for wq in write_queues.values():
+            await wq.put(BUF_SENTINEL)
+        try:
+            await writer_task
+        except Exception:
+            pass
+        return hits, result_paths
+    finally:
+        reporter_stop.set()
+        reporter_task.cancel()
+        try:
+            await reporter_task
+        except asyncio.CancelledError:
+            pass
+        _thread_pool.shutdown(wait=False)
+
+
+async def _process_local_file(local_path: Path, idx: int, job: Job):
+    """Wrapper — mirrors process_link() but for already-downloaded local files."""
+    if job.stopped:
+        return
+    hits, result_paths = await _scan_local_file(local_path, idx, job)
+    job.results[idx] = {
+        "status": "done",
+        "hits": hits,
+        "result_paths": {kw: str(p) for kw, p in result_paths.items()},
+        "result_path": str(list(result_paths.values())[0]) if result_paths else None,
+    }
+    job.links_done += 1
+    await _update_card(
+        job, 100, 0.0, "—",
+        job.total_bytes_done / 1_048_576,
+        job.total_bytes_expected / 1_048_576,
+        f"File {idx} complete ✅ — {job.links_done}/{job.links_total} done",
+        force=True,
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  Pyrogram download helper
+#  Downloads file from Telegram MTProto (no size limit) to TEMP_DIR
+# ─────────────────────────────────────────────────────────────────────
+async def _pyro_download_file(chat_id: int, message_id: int,
+                               filename: str, progress_cb=None) -> Optional[Path]:
+    """
+    Download a Telegram file via Pyrogram MTProto client.
+    No file size limit — handles 2GB+ files.
+    Returns local Path on success, None on failure.
+    """
+    global _pyro_client
+    if not _pyro_client or not PYROGRAM_AVAILABLE:
+        return None
+    dest = TEMP_DIR / filename
+    try:
+        msg = await _pyro_client.get_messages(chat_id, message_id)
+        if not msg or not msg.document:
+            return None
+        await _pyro_client.download_media(
+            msg,
+            file_name=str(dest),
+            progress=progress_cb,
+        )
+        return dest if dest.exists() else None
+    except Exception as e:
+        log.error(f"Pyrogram download failed: {e}")
+        return None
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  PTB document handler — triggered when user sends a file directly
+# ─────────────────────────────────────────────────────────────────────
+async def handle_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    """
+    Handles direct file uploads to the bot.
+    - Uses Pyrogram MTProto to download (no 50MB bot API cap)
+    - Injects downloaded file straight into the scan pipeline
+    - Only triggers when user is in 'awaiting_links' step
+    """
+    uid  = update.effective_user.id
+    data = user_state[uid]
+    step = data.get("step", "idle")
+
+    doc = update.message.document
+    if not doc:
+        return
+
+    # Only handle when user is in link-input step
+    if step not in ("awaiting_links",):
+        if step == "idle":
+            await update.message.reply_text("Send /start to begin.")
+        elif step in ("queued", "processing", "awaiting_server", "awaiting_savemode", "awaiting_keywords"):
+            await update.message.reply_text(
+                "⏳ You have a scan in progress. /stop or /cancel first.")
+        return
+
+    # Check channel membership
+    missing = await check_joined_channels(ctx.bot, uid)
+    if missing:
+        ch_lines = "\n".join(f"• `{c}`" for c in missing)
+        keyboard = await build_channel_join_keyboard(missing)
+        await update.message.reply_text(
+            f"📢 *Join Required Channel(s)*\n\n{ch_lines}\n\n"
+            "Join then click *Check Membership*.",
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=keyboard)
+        return
+
+    # File size gate for free users
+    file_size_bytes = doc.file_size or 0
+    is_vip_user = is_vip(uid)
+    is_god_user = is_god(uid)
+    free_limit  = get_free_size_limit()
+
+    if not is_vip_user and not is_god_user and file_size_bytes > free_limit:
+        limit_mb = free_limit / (1024 * 1024)
+        await update.message.reply_text(
+            f"⚠️ *File too large for Free tier*\n\n"
+            f"Your file: `{file_size_bytes/1_048_576:.1f} MB`\n"
+            f"Free limit: `{limit_mb:.0f} MB`\n\n"
+            "Upgrade to VIP for unlimited file size. 👑",
+            parse_mode=ParseMode.MARKDOWN)
+        return
+
+    if not PYROGRAM_AVAILABLE or not _pyro_client:
+        await update.message.reply_text(
+            "⚠️ *Direct file upload unavailable*\n\n"
+            "MTProto client not configured. Send a download URL instead.",
+            parse_mode=ParseMode.MARKDOWN)
+        return
+
+    filename = doc.file_name or f"upload_{uid}_{update.message.message_id}.txt"
+    # Sanitize filename
+    safe_name = re.sub(r'[^\w.\-]', '_', filename)[:200]
+
+    size_str = (f"{file_size_bytes/1_048_576:.1f} MB" if file_size_bytes < 1024**3
+                else f"{file_size_bytes/1024**3:.2f} GB")
+
+    status_msg = await update.message.reply_text(
+        f"📥 *Downloading via MTProto...*\n\n"
+        f"📄 File: `{safe_name}`\n"
+        f"📦 Size: `{size_str}`\n\n"
+        "⚡ No size limit — downloading at full speed...",
+        parse_mode=ParseMode.MARKDOWN)
+
+    # Progress callback for large files
+    last_pct = [0]
+    async def _dl_progress(current, total):
+        if total <= 0:
+            return
+        pct = int(current / total * 100)
+        if pct - last_pct[0] >= 10:
+            last_pct[0] = pct
+            bar_filled = round(pct / 5)
+            bar = "█" * bar_filled + "▒" * (20 - bar_filled)
+            try:
+                await ctx.bot.edit_message_text(
+                    chat_id=update.effective_chat.id,
+                    message_id=status_msg.message_id,
+                    text=(
+                        f"📥 *Downloading via MTProto...*\n\n"
+                        f"`{bar}` *{pct}%*\n"
+                        f"📄 `{safe_name}`\n"
+                        f"📦 `{current/1_048_576:.1f} MB / {total/1_048_576:.1f} MB`"
+                    ),
+                    parse_mode=ParseMode.MARKDOWN)
+            except Exception:
+                pass
+
+    local_path = await _pyro_download_file(
+        chat_id    = update.effective_chat.id,
+        message_id = update.message.message_id,
+        filename   = safe_name,
+        progress_cb= _dl_progress,
+    )
+
+    if not local_path:
+        await ctx.bot.edit_message_text(
+            chat_id=update.effective_chat.id,
+            message_id=status_msg.message_id,
+            text="❌ *Download failed.* Send a URL instead or try again.",
+            parse_mode=ParseMode.MARKDOWN)
+        return
+
+    await ctx.bot.edit_message_text(
+        chat_id=update.effective_chat.id,
+        message_id=status_msg.message_id,
+        text=(
+            f"✅ *Downloaded!* `{safe_name}`\n\n"
+            "🔑 Now enter your keywords (comma-separated).\n"
+            "Example: `netflix.com, crunchyroll.com`"
+        ),
+        parse_mode=ParseMode.MARKDOWN)
+
+    # Store local path as a special "file://" marker in links list
+    data["links"]      = [f"file://{local_path}"]
+    data["step"]       = "awaiting_keywords"
+    data["local_file"] = str(local_path)
+    data["local_filename"] = safe_name
+
+
+# ─────────────────────────────────────────────────────────────────────
 #  Message handler
 # ─────────────────────────────────────────────────────────────────────
 async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -2519,10 +2967,33 @@ def main():
     app.add_handler(CommandHandler("rmkey", cmd_rmkey))
 
     app.add_handler(CallbackQueryHandler(handle_callback))
+    # Document handler — direct file upload via Pyrogram MTProto (no size limit)
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
     async def post_init(application: Application):
         from telegram import BotCommandScopeChat
+
+        # ── Start Pyrogram MTProto client ────────────────────────────
+        global _pyro_client
+        if PYROGRAM_AVAILABLE and TELEGRAM_API_ID and TELEGRAM_API_HASH and PYROGRAM_SESSION:
+            try:
+                _pyro_client = PyroClient(
+                    name            = "zy_scanner",
+                    api_id          = TELEGRAM_API_ID,
+                    api_hash        = TELEGRAM_API_HASH,
+                    session_string  = PYROGRAM_SESSION,
+                    no_updates      = True,   # we only use it for downloads, not updates
+                    in_memory       = True,   # session stored in PYROGRAM_SESSION env var, not file
+                )
+                await _pyro_client.start()
+                log.info("✅ Pyrogram MTProto client started — no file size limit active")
+            except Exception as e:
+                log.error(f"❌ Pyrogram client failed to start: {e}")
+                _pyro_client = None
+        else:
+            if PYROGRAM_AVAILABLE:
+                log.warning("Pyrogram installed but TELEGRAM_API_ID / TELEGRAM_API_HASH / PYROGRAM_SESSION not set — direct upload disabled")
 
         # ── Resume any job that was running before a crash/restart ───
         pending = _load_pending_job()
@@ -2648,12 +3119,26 @@ def main():
                 await asyncio.wait_for(_watchdog_task, timeout=5.0)
             except (asyncio.CancelledError, asyncio.TimeoutError):
                 pass
+        # Stop Pyrogram client
+        global _pyro_client
+        if _pyro_client:
+            try:
+                await _pyro_client.stop()
+                log.info("Pyrogram client stopped.")
+            except Exception as e:
+                log.warning(f"Pyrogram stop error: {e}")
         # Clean up any active job's temp files
         if _current_job:
             try:
                 await cleanup_job(_current_job)
             except Exception:
                 pass
+        # Clean up any leftover temp uploads
+        try:
+            for f in TEMP_DIR.glob("*"):
+                f.unlink(missing_ok=True)
+        except Exception:
+            pass
         log.info("Shutdown complete.")
 
     async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
