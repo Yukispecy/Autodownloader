@@ -4,4 +4,4 @@ aiofiles>=23.0.0
 pyrogram==2.0.106
 tgcrypto==1.2.5
 httpx
-# bust-v5
+# bust-v6
