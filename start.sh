@@ -1,3 +1,5 @@
 #!/bin/bash
-pip install --force-reinstall --no-cache-dir python-telegram-bot==20.7
+pip install --upgrade pip wheel setuptools
+pip install tgcrypto==1.2.5 --only-binary=:all: || pip install tgcrypto==1.2.5
+pip install -r requirements.txt
 python bot.py

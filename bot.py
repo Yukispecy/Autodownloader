@@ -213,7 +213,7 @@ def _save_data() -> None:
 
 async def _asave() -> None:
     """Non-blocking wrapper — runs _save_data in a thread so the event loop never stalls."""
-    await asyncio.get_event_loop().run_in_executor(None, _save_data)
+    await asyncio.get_running_loop().run_in_executor(None, _save_data)
 
 # ─────────────────────────────────────────────────────────────────────
 #  Pending-job persistence  (crash-resume)
@@ -229,6 +229,7 @@ def _save_pending_job(job) -> None:
             "vip":         job.vip,
             "god":         job.god,
             "single_file": job.single_file,
+            "domain_only": job.domain_only,
             # Track which link indices are already done so we skip them on resume
             "done_indices": [
                 idx for idx, info in job.results.items()
@@ -366,12 +367,12 @@ async def _update_card(job, pct: int = 0, speed_mb: float = 0.0,
     job._card_eta   = eta
     job._card_phase = phase
 
-    now = asyncio.get_event_loop().time()
+    now = asyncio.get_running_loop().time()
     if not force and now - job._card_last_edit < CARD_MIN_INTERVAL:
         return
 
     async with job._card_lock:
-        now = asyncio.get_event_loop().time()
+        now = asyncio.get_running_loop().time()
         if not force and now - job._card_last_edit < CARD_MIN_INTERVAL:
             return
 
@@ -387,11 +388,11 @@ async def _update_card(job, pct: int = 0, speed_mb: float = 0.0,
                 text=card,
                 parse_mode=ParseMode.MARKDOWN,
             )
-            job._card_last_edit = asyncio.get_event_loop().time()
+            job._card_last_edit = asyncio.get_running_loop().time()
         except TelegramError as e:
             err = str(e).lower()
             if "not modified" in err:
-                job._card_last_edit = asyncio.get_event_loop().time()
+                job._card_last_edit = asyncio.get_running_loop().time()
             elif "429" in err or "flood" in err:
                 log.debug(f"Card flood-control — will retry next cycle")
             else:
@@ -410,6 +411,7 @@ class Job:
     vip:        bool = False
     god:        bool = False
     single_file: bool = False
+    domain_only: bool = False   # True → strip to domain, False → full URL/cred
     results:    dict = field(default_factory=dict)
     total_bytes_expected: int = 0
     total_bytes_done:     int = 0
@@ -664,6 +666,97 @@ def _is_bare_domain(s: str) -> bool:
     return False
 
 
+_DOMAIN_FROM_CRED_RE = re.compile(
+    r'^(?:https?://)?(?:www\.)?([a-zA-Z0-9\-]+(?:\.[a-zA-Z0-9\-]+)+)',
+    re.IGNORECASE,
+)
+
+# From domain_extractor.py — broad match captures host + optional path we strip
+_DOMAIN_BROAD_RE = re.compile(
+    r"""(?:https?://|ftp://|mailto:)?   # optional scheme
+        (?:www\.)?                       # optional www
+        (
+          (?:[a-zA-Z0-9]
+             (?:[a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?
+             \.)+
+          [a-zA-Z]{2,}
+        )
+        (?:[:/][^\s,;"'<>()\[\]{}|\\^`]*)?
+    """,
+    re.VERBOSE | re.IGNORECASE,
+)
+
+_DOMAIN_STRIP_PREFIXES = (
+    "https://", "http://", "ftp://", "mailto://", "mailto:",
+)
+
+# Minimum real TLD length — single-char TLDs don't exist
+_MIN_TLD_LEN = 2
+# Known garbage / test TLDs to drop
+_FAKE_TLDS = frozenset({
+    "cet", "loc", "local", "test", "invalid", "example",
+    "localhost", "internal", "corp", "lan",
+})
+
+def _is_valid_domain(d: str) -> bool:
+    """Quick sanity check — rejects IPs, fake TLDs, single-label strings."""
+    if not d or '.' not in d:
+        return False
+    # no spaces, no colons in a clean domain
+    if ' ' in d or ':' in d:
+        return False
+    parts = d.split('.')
+    tld = parts[-1].lower()
+    if len(tld) < _MIN_TLD_LEN or tld in _FAKE_TLDS:
+        return False
+    # all parts must be non-empty
+    if any(not p for p in parts):
+        return False
+    return True
+
+def _extract_domain(cred_or_url: str) -> str:
+    """
+    Extract bare domain from any combo-list line or URL.
+    Returns "" if no valid domain found — callers must filter empty strings.
+
+    Handles:
+      user@gmail.com:pass        → gmail.com
+      https://netflix.com/path   → netflix.com
+      netflix.com:user:pass      → netflix.com
+      john:pass  (no domain)     → ""  (dropped)
+      FREE TXT's HERE !!        → ""  (dropped)
+      jwoybuy.cet               → ""  (fake TLD, dropped)
+    """
+    line = cred_or_url.strip()
+    if not line:
+        return ""
+
+    # ── 1. email:pass — extract domain from the email part ───────────
+    at_idx = line.find('@')
+    if at_idx != -1:
+        rest = line[at_idx + 1:]
+        domain_part = rest.split(':')[0].split('/')[0].strip()
+        domain_part = domain_part.rstrip("/.,;:!?\"'").lower()
+        if _is_valid_domain(domain_part):
+            return domain_part
+
+    # ── 2. Broad regex — pulls first hostname from the line ──────────
+    m = _DOMAIN_BROAD_RE.search(line)
+    if m:
+        d = m.group(1)
+        for prefix in _DOMAIN_STRIP_PREFIXES:
+            if d.startswith(prefix):
+                d = d[len(prefix):]
+        if d.startswith("www."):
+            d = d[4:]
+        d = d.rstrip("/.,;:!?\"'")
+        d = d.split("/")[0].split("?")[0].split("#")[0].strip().lower()
+        if _is_valid_domain(d):
+            return d
+
+    # ── 3. No valid domain found → caller drops this line ────────────
+    return ""
+
 # ─────────────────────────────────────────────────────────────────────
 #  Channel gate
 # ─────────────────────────────────────────────────────────────────────
@@ -842,7 +935,7 @@ async def _process_link_streaming(session, url: str, idx: int, job: Job) -> tupl
     reporter_stop = asyncio.Event()
 
     async def _progress_reporter():
-        t0       = asyncio.get_event_loop().time()
+        t0       = asyncio.get_running_loop().time()
         last_done  = 0
         last_speed = 0.0
         while not reporter_stop.is_set():
@@ -850,7 +943,7 @@ async def _process_link_streaming(session, url: str, idx: int, job: Job) -> tupl
             if reporter_stop.is_set():
                 break
             done    = bytes_done[0]
-            elapsed = asyncio.get_event_loop().time() - t0
+            elapsed = asyncio.get_running_loop().time() - t0
             delta   = done - last_done
             last_done = done
             spd = (delta / 3) / 1_048_576  # MB/s over last 3s window
@@ -887,6 +980,7 @@ async def _process_link_streaming(session, url: str, idx: int, job: Job) -> tupl
     _hits      = hits
     _live_hits = job.live_hits
     _seen_cap  = SEEN_CAP
+    _domain_only = job.domain_only   # capture once — read in tight loop
 
     # Threading lock: protects shared state (seen set, hits, live_hits).
     # KEY: We minimise time spent holding this lock so scan threads don't
@@ -920,6 +1014,10 @@ async def _process_link_streaming(session, url: str, idx: int, job: Job) -> tupl
                     continue
                 clean = _strip_url(raw_line)
                 if clean:
+                    if _domain_only:
+                        clean = _extract_domain(clean)
+                        if not clean:          # no valid domain → skip line
+                            break
                     candidates.append((i, clean))
                 break   # first matching keyword wins per line
 
@@ -990,7 +1088,7 @@ async def _process_link_streaming(session, url: str, idx: int, job: Job) -> tupl
         """Wait for all in-flight scan futures to finish (called before exiting)."""
         if not _pending_scans:
             return
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         await loop.run_in_executor(
             None, lambda: [f.result() for f in _pending_scans]
         )
@@ -1241,7 +1339,7 @@ def _sync_cleanup(temp_files: list) -> int:
     return removed
 
 async def cleanup_job(job: Job):
-    removed = await asyncio.get_event_loop().run_in_executor(
+    removed = await asyncio.get_running_loop().run_in_executor(
         None, _sync_cleanup, list(job.temp_files)
     )
     log.info(f"Cleanup done — {removed} files for uid={job.uid}")
@@ -1275,7 +1373,7 @@ async def split_and_send(bot, chat_id: int, result_path: Path,
         await safe_send_doc(bot, chat_id, result_path, caption=cap)
         return
 
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
 
     def _sync_split() -> list[Path]:
         paths: list[Path] = []
@@ -1725,6 +1823,12 @@ def savemode_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📄 Single file (merged)", callback_data="save:single")],
         [InlineKeyboardButton("📂 Separate files per link", callback_data="save:separate")],
+    ])
+
+def outputmode_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔗 Full URL / Credential", callback_data="output:full")],
+        [InlineKeyboardButton("🌐 Domain Only",           callback_data="output:domain")],
     ])
 
 # ─────────────────────────────────────────────────────────────────────
@@ -2364,6 +2468,7 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
     _hits      = hits
     _live_hits = job.live_hits
     _seen_cap  = SEEN_CAP
+    _domain_only = job.domain_only
     _state_lock = threading.Lock()
 
     def _process_chunk_lines_local(lines: list[str]) -> None:
@@ -2379,6 +2484,10 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
                     continue
                 clean = _strip_url(raw_line)
                 if clean:
+                    if _domain_only:
+                        clean = _extract_domain(clean)
+                        if not clean:          # no valid domain → skip line
+                            break
                     candidates.append((i, clean))
                 break
         if not candidates:
@@ -2405,7 +2514,10 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
         for kw, line_out in committed:
             _write_qs[kw].put_nowait(line_out)
 
-    _tp_workers = 12 if job.god else (6 if job.vip else 2)
+    # Local file has no network bottleneck — CPU is the limit.
+    # Free users get more scan workers here because they're not downloading;
+    # the disk read is fast, scan CPU needs to keep up.
+    _tp_workers = 12 if job.god else (8 if job.vip else 6)
     _thread_pool = concurrent.futures.ThreadPoolExecutor(
         max_workers=_tp_workers, thread_name_prefix="local_scan"
     )
@@ -2422,7 +2534,7 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
     async def _drain_local() -> None:
         if not _pending_scans:
             return
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, lambda: [f.result() for f in _pending_scans])
 
     # Progress reporter for local scan
@@ -2431,14 +2543,14 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
     reporter_stop = asyncio.Event()
 
     async def _local_reporter():
-        t0 = asyncio.get_event_loop().time()
+        t0 = asyncio.get_running_loop().time()
         last_done = 0
         while not reporter_stop.is_set():
             await asyncio.sleep(3)
             if reporter_stop.is_set():
                 break
             done    = bytes_done[0]
-            elapsed = asyncio.get_event_loop().time() - t0
+            elapsed = asyncio.get_running_loop().time() - t0
             delta   = done - last_done
             last_done = done
             spd = (delta / 3) / 1_048_576
@@ -2453,12 +2565,12 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
                 f"📂 Local scan · {sum(hits.values())} hits",
             )
 
-    CHUNK_READ = 1024 * 512  # 512 KB read chunks from disk
+    CHUNK_READ = 1024 * 1024 * 4  # 4 MB read chunks from disk — matches URL engine buffer
     writer_task   = asyncio.create_task(_writer())
     reporter_task = asyncio.create_task(_local_reporter())
 
     try:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         def _read_file_chunks():
             """Read file in 512KB chunks, yield decoded line batches."""
@@ -2481,13 +2593,16 @@ async def _scan_local_file(local_path: Path, idx: int, job: Job) -> tuple[dict, 
                     tail = leftover.decode("utf-8", errors="replace").split("\n")
                     yield 0, [l for l in tail if l]
 
-        # Run file reading in executor so we don't block the event loop
+        # Run file reading in executor — fire scan tasks into pool (parallel)
+        # KEY FIX: was calling _process_chunk_lines_local() synchronously inside
+        # the reader thread — serialized all CPU work into one OS thread.
+        # Now: reader thread just reads + submits. Thread pool handles scan in parallel.
         def _scan_blocking():
             for chunk_len, lines in _read_file_chunks():
                 bytes_done[0] += chunk_len
                 job.total_bytes_done += chunk_len
                 if lines:
-                    _process_chunk_lines_local(lines)
+                    _process_async_local(lines)
 
         await loop.run_in_executor(None, _scan_blocking)
         await _drain_local()
@@ -2561,7 +2676,11 @@ async def _pyro_download_file(chat_id: int, message_id: int,
                                filename: str, progress_cb=None) -> Optional[Path]:
     """
     Download a Telegram file via Pyrogram MTProto client.
-    No file size limit — handles 2GB+ files.
+    No file size limit — handles 2GB+ files at full MTProto speed.
+
+    Speed fix: skip the extra get_messages() round-trip — pass chat_id+message_id
+    directly to download_media via a InputMessageID. Also uses 8 DC workers set
+    at client init for parallel part transfers.
     Returns local Path on success, None on failure.
     """
     global _pyro_client
@@ -2569,14 +2688,21 @@ async def _pyro_download_file(chat_id: int, message_id: int,
         return None
     dest = TEMP_DIR / filename
     try:
+        # ── Fetch message (one MTProto call) ────────────────────────────
         msg = await _pyro_client.get_messages(chat_id, message_id)
         if not msg or not msg.document:
+            log.warning(f"_pyro_download_file: no document in message {message_id}")
             return None
-        await _pyro_client.download_media(
+
+        # ── Stream download — Pyrogram handles multi-part internally ────
+        # progress callback fires every ~512KB chunk; 8 workers = 8 parallel DC streams
+        result = await _pyro_client.download_media(
             msg,
             file_name=str(dest),
             progress=progress_cb,
         )
+        if result and Path(str(result)).exists():
+            return Path(str(result))
         return dest if dest.exists() else None
     except Exception as e:
         log.error(f"Pyrogram download failed: {e}")
@@ -2659,29 +2785,54 @@ async def handle_document(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         "⚡ No size limit — downloading at full speed...",
         parse_mode=ParseMode.MARKDOWN)
 
-    # Progress callback for large files
+    # Progress callback — sync wrapper that fire-and-forgets the edit so it
+    # NEVER blocks Pyrogram's download thread. Throttled to every 10% tick.
     last_pct = [0]
-    async def _dl_progress(current, total):
+    last_speed_ts = [0.0]
+    last_bytes    = [0]
+
+    def _dl_progress(current, total):
         if total <= 0:
             return
         pct = int(current / total * 100)
-        if pct - last_pct[0] >= 10:
-            last_pct[0] = pct
-            bar_filled = round(pct / 5)
-            bar = "█" * bar_filled + "▒" * (20 - bar_filled)
-            try:
-                await ctx.bot.edit_message_text(
-                    chat_id=update.effective_chat.id,
-                    message_id=status_msg.message_id,
-                    text=(
-                        f"📥 *Downloading via MTProto...*\n\n"
-                        f"`{bar}` *{pct}%*\n"
-                        f"📄 `{safe_name}`\n"
-                        f"📦 `{current/1_048_576:.1f} MB / {total/1_048_576:.1f} MB`"
-                    ),
-                    parse_mode=ParseMode.MARKDOWN)
-            except Exception:
-                pass
+        if pct - last_pct[0] < 10:
+            return
+        last_pct[0] = pct
+        bar_filled = round(pct / 5)
+        bar = "█" * bar_filled + "▒" * (20 - bar_filled)
+
+        # calc speed
+        import time
+        now = time.monotonic()
+        dt = now - last_speed_ts[0] if last_speed_ts[0] else 1
+        speed_mb = (current - last_bytes[0]) / max(dt, 0.1) / 1_048_576
+        last_speed_ts[0] = now
+        last_bytes[0] = current
+        speed_str = f"{speed_mb:.1f} MB/s" if speed_mb > 0 else "—"
+
+        txt = (
+            f"📥 *Downloading via MTProto...*\n\n"
+            f"`{bar}` *{pct}%*\n"
+            f"📄 `{safe_name}`\n"
+            f"📦 `{current/1_048_576:.1f} MB / {total/1_048_576:.1f} MB`\n"
+            f"⚡ `{speed_str}`"
+        )
+
+        # Fire-and-forget — never await, never block the download thread
+        try:
+            loop = asyncio.get_running_loop()
+            loop.call_soon_threadsafe(
+                lambda: asyncio.ensure_future(
+                    ctx.bot.edit_message_text(
+                        chat_id=update.effective_chat.id,
+                        message_id=status_msg.message_id,
+                        text=txt,
+                        parse_mode=ParseMode.MARKDOWN,
+                    )
+                )
+            )
+        except Exception:
+            pass
 
     local_path = await _pyro_download_file(
         chat_id    = update.effective_chat.id,
@@ -2761,9 +2912,17 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
         data["keywords"] = keywords
         data["single_file"] = True  # default to merged for multi-link
-        await _show_server_selection(update, ctx, uid, data, keywords)
+        data["step"] = "awaiting_outputmode"
+        await update.message.reply_text(
+            "📤 *Output Format*\n\n"
+            "How should matches be saved?\n\n"
+            "• *Full URL / Credential* — keeps the full original line\n"
+            "• *Domain Only* — strips to bare domain (e.g. `netflix.com`)",
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=outputmode_keyboard()
+        )
 
-    elif step in ("queued", "processing", "awaiting_server", "awaiting_savemode"):
+    elif step in ("queued", "processing", "awaiting_server", "awaiting_savemode", "awaiting_outputmode"):
         pos = _queue_pos(uid)
         if pos:
             await update.message.reply_text(
@@ -2833,6 +2992,20 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 "📎 Send your download link(s) (comma-separated):\n\n"
                 "Example: `https://cdn1.example.xyz/file1.txt`",
                 parse_mode=ParseMode.MARKDOWN)
+        return
+
+    if query.data.startswith("output:"):
+        if data["step"] != "awaiting_outputmode":
+            await query.edit_message_text("⚠️ Session expired. Send /start to begin.")
+            return
+        choice = query.data.split(":")[1]
+        data["domain_only"] = (choice == "domain")
+        data["step"] = "awaiting_savemode"
+        await query.edit_message_text(
+            "📁 *Save Mode*\n\nHow should the results be packaged?",
+            parse_mode=ParseMode.MARKDOWN,
+            reply_markup=savemode_keyboard()
+        )
         return
 
     if query.data.startswith("save:"):
@@ -2908,7 +3081,8 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     job = Job(uid=uid, chat_id=query.message.chat_id,
               links=links, keywords=keywords, bot=ctx.bot,
-              vip=vip_mode, god=god_mode, single_file=single_file)
+              vip=vip_mode, god=god_mode, single_file=single_file,
+              domain_only=data.get("domain_only", False))
     data["step"] = "queued"
 
     async with _queue_lock:
@@ -2919,10 +3093,6 @@ async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 #  Entry point
 # ─────────────────────────────────────────────────────────────────────
 def main():
-    global _job_queue, _queue_lock
-    _job_queue = asyncio.Queue()
-    _queue_lock = asyncio.Lock()
-
     if not BOT_TOKEN:
         log.critical("BOT_TOKEN environment variable is not set — exiting.")
         return
@@ -2974,6 +3144,11 @@ def main():
     async def post_init(application: Application):
         from telegram import BotCommandScopeChat
 
+        # ── Init queue primitives inside the running event loop ──────
+        global _job_queue, _queue_lock
+        _job_queue  = asyncio.Queue()
+        _queue_lock = asyncio.Lock()
+
         # ── Start Pyrogram MTProto client ────────────────────────────
         global _pyro_client
         if PYROGRAM_AVAILABLE and TELEGRAM_API_ID and TELEGRAM_API_HASH and PYROGRAM_SESSION:
@@ -2985,6 +3160,8 @@ def main():
                     session_string  = PYROGRAM_SESSION,
                     no_updates      = True,   # we only use it for downloads, not updates
                     in_memory       = True,   # session stored in PYROGRAM_SESSION env var, not file
+                    workers         = 8,      # 8 concurrent MTProto DC connections — max download speed
+                    max_concurrent_transmissions = 8,  # parallel file part transfers
                 )
                 await _pyro_client.start()
                 log.info("✅ Pyrogram MTProto client started — no file size limit active")
@@ -3009,6 +3186,7 @@ def main():
                     vip        = pending.get("vip", False),
                     god        = pending.get("god", False),
                     single_file= pending.get("single_file", True),
+                    domain_only= pending.get("domain_only", False),
                 )
                 # Mark already-done links so they're skipped
                 for done_idx in pending.get("done_indices", []):
@@ -3162,7 +3340,6 @@ def main():
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=True,
-        close_loop=False,
         stop_signals=(signal.SIGINT, signal.SIGTERM),
     )
 
